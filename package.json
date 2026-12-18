@@ -1,0 +1,14 @@
+{
+  "name": "vertex-openai-gateway",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node.js 22 gateway turning GCP $300 Vertex AI credits into an OpenAI-compatible API on Cloud Run ($0 idle).",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
