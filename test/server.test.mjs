@@ -255,3 +255,73 @@ test('aistudio mode forwards GEMINI_API_KEY and returns 501 for /v1/images/gener
     mockAiStudio.server.close();
   }
 });
+
+test('/v1/search/deals forwards Google Search Grounding and parses community feasibility metadata', async () => {
+  const searchCalls = [];
+  clearTokenCache();
+  delete process.env.GCP_ACCESS_TOKEN;
+
+  const mockMetadata = await startHttpServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ access_token: 'mock-gcp-token', expires_in: 3600 }));
+  });
+
+  const mockVertex = await startHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    searchCalls.push({ url: req.url, body });
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: '```json\n{"items":[{"title":"Verified free API tier","url":"https://x.com/example/status/123","sourceName":"X","lang":"zh","summary":"Free daily calls without card","communityComments":["Confirmed working","Daily rate limit applies"],"feasibilityHint":"verified_working","feasibilityReason":"Multiple replies confirmed"},{"title":"Bad entry","url":"not-a-url"}]}\n```',
+                },
+              ],
+            },
+            groundingMetadata: {
+              groundingChunks: [{ web: { uri: 'https://x.com/example/status/123' } }],
+            },
+          },
+        ],
+      }),
+    );
+  });
+
+  const gateway = await startHttpServer(
+    createGatewayHandler({
+      projectId: 'demo-proj',
+      location: 'global',
+      defaultChatModel: 'gemini-2.5-flash',
+      gatewayApiKey: 'sk-search-test',
+      vertexBaseUrl: mockVertex.url,
+      metadataUrl: `${mockMetadata.url}/token`,
+    }),
+  );
+
+  try {
+    const res = await fetch(`${gateway.url}/v1/search/deals`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sk-search-test', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lang: 'zh', maxItems: 3 }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.lang, 'zh');
+    assert.equal(data.items.length, 1);
+    assert.equal(data.items[0].feasibilityHint, 'verified_working');
+    assert.equal(data.items[0].communityComments.length, 2);
+    assert.deepEqual(data.groundingUrls, ['https://x.com/example/status/123']);
+    assert.deepEqual(searchCalls[0].body.tools, [{ googleSearch: {} }]);
+    assert.ok(searchCalls[0].url.includes('/gemini-2.5-flash:generateContent'));
+  } finally {
+    gateway.server.close();
+    mockVertex.server.close();
+    mockMetadata.server.close();
+  }
+});

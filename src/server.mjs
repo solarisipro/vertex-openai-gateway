@@ -62,6 +62,18 @@ function normalizeModelName(rawModel, defaultModel, upstreamMode) {
   return name.includes('/') ? name : `google/${name}`;
 }
 
+function stripJsonCodeFence(text) {
+  const raw = String(text || '').trim();
+  const match = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const candidate = match ? match[1].trim() : raw;
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return candidate.slice(firstBrace, lastBrace + 1);
+  }
+  return candidate;
+}
+
 /**
  * Create the Node HTTP request handler for Vertex AI or AI Studio upstream.
  */
@@ -223,6 +235,46 @@ export function createGatewayHandler(overrides = {}) {
     return { ok: false, status: lastStatus, errorText: lastErrorText };
   }
 
+  async function callVertexGroundedSearch({ prompt, model }) {
+    const accessToken = await getAccessToken({ metadataUrl: cfg.metadataUrl });
+    const base = resolveVertexBaseUrl(cfg.location);
+    const targetModel = model || cfg.defaultChatModel || 'gemini-2.5-flash';
+    const endpoint = `${base}/v1/projects/${encodeURIComponent(cfg.projectId)}/locations/${encodeURIComponent(cfg.location)}/publishers/google/models/${encodeURIComponent(targetModel)}:generateContent`;
+
+    const upstream = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        tools: [{ googleSearch: {} }],
+        generationConfig: { temperature: 0.2 },
+      }),
+      signal: AbortSignal.timeout(90000),
+    });
+
+    const rawText = await upstream.text();
+    if (!upstream.ok) {
+      return { ok: false, status: upstream.status, errorText: rawText.slice(0, 500) };
+    }
+
+    const parsed = JSON.parse(rawText);
+    const candidate = parsed?.candidates?.[0] || {};
+    const parts = candidate?.content?.parts || [];
+    const text = parts
+      .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+      .join('\n')
+      .trim();
+    const groundingChunks = candidate?.groundingMetadata?.groundingChunks || [];
+    const groundingUrls = groundingChunks
+      .map((chunk) => chunk?.web?.uri)
+      .filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u));
+
+    return { ok: true, model: targetModel, text, groundingUrls: Array.from(new Set(groundingUrls)) };
+  }
+
   async function callOpenAiUpstream(body) {
     const modelName = normalizeModelName(body.model, cfg.defaultChatModel, cfg.upstreamMode);
     const forwardBody = { ...body, model: modelName };
@@ -366,6 +418,76 @@ export function createGatewayHandler(overrides = {}) {
           aspectRatio,
           promptUsed: prompt,
           images: result.images,
+        });
+      } catch (err) {
+        return sendJson(res, 502, { error: { message: err.message, type: 'upstream_error' } });
+      }
+    }
+
+    if (req.method === 'POST' && pathname === '/v1/search/deals') {
+      if (cfg.upstreamMode === 'aistudio') {
+        return sendJson(res, 501, {
+          error: {
+            message: 'Grounded search requires GCP Vertex AI mode (deploy to Cloud Run with GCP_PROJECT_ID).',
+            type: 'not_implemented_in_aistudio',
+          },
+        });
+      }
+      if (!cfg.projectId) {
+        return sendJson(res, 500, { error: { message: 'GCP_PROJECT_ID is not configured', type: 'config_error' } });
+      }
+
+      const lang = body?.lang === 'en' ? 'en' : 'zh';
+      const topicHint = String(body?.topicHint || '').trim().slice(0, 600);
+      const maxItems = Math.min(Math.max(Number.parseInt(body?.maxItems || '4', 10) || 4, 1), 8);
+      const targetModel = String(body?.model || cfg.defaultChatModel);
+
+      const searchPrompt = topicHint
+        ? [
+            `Use Google Search to check real user replies, comments, and verification reports (both Chinese & English) for this AI/dev free-tier offer or post:`,
+            `Topic/Post: ${topicHint}`,
+            `Check whether users report it is still working, conditional (region/card/rate limit), or expired/patched/fake.`,
+            `Return ONLY valid raw JSON (no markdown commentary) with schema:`,
+            `{"items":[{"title":"...","url":"https://...","sourceName":"X / Reddit / Linux.do / ...","lang":"${lang}","summary":"...","communityComments":["..."],"feasibilityHint":"verified_working|conditional|expired_or_broken|unverified","feasibilityReason":"..."}]}`,
+          ].join('\n')
+        : lang === 'zh'
+          ? [
+              `请使用 Google Search 搜索最近 7 天内 x.com、linux.do、v2ex.com、github.com 及中文技术社区上关于「免费 AI API 额度、免费 Gemini / Claude / DeepSeek / OpenRouter、学生教育优惠、免费云资源/VPS、开源免费平替」的真实中文热门讨论或教程（最多 ${maxItems} 条）。`,
+              `必须核查帖子底部评论区或网友回复（如：亲测有效、已失效、锁区、需绑卡、限速、避坑反馈），严禁收录破解版、盗版或假学籍内容。`,
+              `仅输出合法原始 JSON（不要加多余解释），格式严格如下：`,
+              `{"items":[{"title":"标题","url":"https://...","sourceName":"X / Linux.do / V2EX / GitHub","lang":"zh","summary":"一句话说明免费额度与门槛","communityComments":["网友实测评论1","网友实测评论2"],"feasibilityHint":"verified_working|conditional|expired_or_broken|unverified","feasibilityReason":"结合评论区说明是否仍可行及限制"}]}`,
+            ].join('\n')
+          : [
+              `Use Google Search to find up to ${maxItems} recent (last 7 days) English discussions, threads, or announcements on x.com, reddit.com, news.ycombinator.com, github.com, or official AI/cloud blogs about FREE AI API tiers, student developer perks, always-free cloud credits, or open-source cost-saving alternatives.`,
+              `Explicitly inspect bottom comments and user replies to verify whether readers confirm it works, requires a card/region/student status, or report it as expired/patched/broken. Never include piracy, cracked software, or fake ID methods.`,
+              `Return ONLY valid raw JSON (no extra commentary) using this exact schema:`,
+              `{"items":[{"title":"...","url":"https://...","sourceName":"X / Reddit / HN / Official Blog","lang":"en","summary":"...","communityComments":["reply 1","reply 2"],"feasibilityHint":"verified_working|conditional|expired_or_broken|unverified","feasibilityReason":"..."}]}`,
+            ].join('\n');
+
+      try {
+        const result = await callVertexGroundedSearch({ prompt: searchPrompt, model: targetModel });
+        if (!result.ok) {
+          return sendJson(res, result.status, {
+            error: { message: result.errorText, type: 'vertex_search_error' },
+          });
+        }
+        let parsedJson = { items: [] };
+        try {
+          parsedJson = JSON.parse(stripJsonCodeFence(result.text));
+        } catch {
+          parsedJson = { items: [] };
+        }
+        const items = Array.isArray(parsedJson?.items)
+          ? parsedJson.items
+              .filter((it) => it && typeof it.url === 'string' && /^https?:\/\//i.test(it.url.trim()))
+              .slice(0, maxItems)
+          : [];
+
+        return sendJson(res, 200, {
+          model: result.model,
+          lang,
+          items,
+          groundingUrls: result.groundingUrls,
         });
       } catch (err) {
         return sendJson(res, 502, { error: { message: err.message, type: 'upstream_error' } });
